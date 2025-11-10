@@ -115,7 +115,7 @@ class FEM3D(nn.Module):
 # 增加
 
 
-class COSeg(nn.Module):
+class DMSS(nn.Module):
     def __init__(self, args):
         super(COSeg, self).__init__()
         self.n_way = args.n_way
