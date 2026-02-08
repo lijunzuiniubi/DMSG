@@ -122,8 +122,8 @@ def interactive_crop_viewer(pcd):
 
     return cropped_geometry, view_params
 
-
+#save_dir = os.path.join(pred_path, f"{query_name}_{support_name}")
 if __name__ == "__main__":
-    scene_path = "/home/user/li/scannet_frames_25k/scene0333_00"
+    scene_path = "/home/user/li/scannet_frames_25k/scene0424_00"
     pcd = build_scene(scene_path, save_file="scene0118_full.ply", step=1)
     cropped_geometry, view_params = interactive_crop_viewer(pcd)

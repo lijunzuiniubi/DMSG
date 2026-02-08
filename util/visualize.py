@@ -161,7 +161,7 @@ if __name__ == "__main__":
         10: "bookcase",
         11: "board",
         12: "clutter",
-        13: "desk",
+        # 13: "desk",
     }
     classname2idx = {value: key for key, value in class2type.items()}
     colors = {
@@ -178,7 +178,7 @@ if __name__ == "__main__":
         "bookcase": [10, 200, 100],
         "board": [255, 192, 203],
         "clutter": [50, 50, 50],
-        "desk": [200, 200, 100],
+        # "desk": [200, 200, 100],
     }
 
     color_map = {}

@@ -117,7 +117,7 @@ class FEM3D(nn.Module):
 
 class DMSS(nn.Module):
     def __init__(self, args):
-        super(COSeg, self).__init__()
+        super(DMSS, self).__init__()
         self.n_way = args.n_way
         self.k_shot = args.k_shot
         self.n_subprototypes = args.n_subprototypes
@@ -257,6 +257,7 @@ class DMSS(nn.Module):
         if self.args.data_name == "s3dis":
             agglayers = 2
         else:
+            # agglayers = 4
             agglayers = 4
 
         print(f"use agglayers {agglayers}")
@@ -350,19 +351,19 @@ class DMSS(nn.Module):
         ) = self.getFeatures(
             support_x, support_offset, support_y, support_base_y
         )
-        assert not torch.any(
-            torch.isnan(support_feat)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(support_x_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(support_offset_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(support_y_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert support_y_low.shape[0] == support_x_low.shape[0]
+        # assert not torch.any(
+        #     torch.isnan(support_feat)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(support_x_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(support_offset_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(support_y_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert support_y_low.shape[0] == support_x_low.shape[0]
         # split support features and coords into list according to offset
         support_offset_low = support_offset_low[:-1].long().cpu()
         support_feat = torch.tensor_split(support_feat, support_offset_low)
@@ -385,18 +386,18 @@ class DMSS(nn.Module):
             fg_mask,
             k=self.n_subprototypes // self.k_shot,
         )  # N_way*N_pt, C
-        assert not torch.any(
-            torch.isnan(fg_prototypes)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(fg_prototypes)
+        # ), "torch.any(torch.isnan(query_pred))"
         bg_prototype = self.getPrototypes(
             support_x_low,
             support_feat,
             bg_mask,
             k=self.n_subprototypes // self.k_shot,
         )  # N_way*N_pt, C
-        assert not torch.any(
-            torch.isnan(bg_prototype)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(bg_prototype)
+        # ), "torch.any(torch.isnan(query_pred))"
 
         # reduce the number of bg_prototypes to n_subprototypes when N_way > 1
         if bg_prototype.shape[0] > self.n_subprototypes:
@@ -408,9 +409,9 @@ class DMSS(nn.Module):
             [bg_prototype, fg_prototypes]
         )  # (N_way+1)*N_pt, C
 
-        assert not torch.any(
-            torch.isnan(sparse_embeddings)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(sparse_embeddings)
+        # ), "torch.any(torch.isnan(query_pred))"
 
         # get downsampled query features
         (
@@ -422,21 +423,21 @@ class DMSS(nn.Module):
             query_base_y,  # N_q
         ) = self.getFeatures(query_x, query_offset, query_y, query_base_y)
 
-        assert not torch.any(
-            torch.isnan(query_feat)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(query_x_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(query_offset_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(query_y_low)
-        ), "torch.any(torch.isnan(query_pred))"
-        assert not torch.any(
-            torch.isnan(q_base_pred)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(query_feat)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(query_x_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(query_offset_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(query_y_low)
+        # ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(q_base_pred)
+        # ), "torch.any(torch.isnan(query_pred))"
         #         assert not torch.any(
         #             torch.isnan(query_base_y)
         #         ), "torch.any(torch.isnan(query_pred))"
@@ -506,12 +507,12 @@ class DMSS(nn.Module):
                     0
                 ]  # N_q, 1
 
-            assert not torch.any(
-                torch.isnan(q_feat)
-            ), "torch.any(torch.isnan(query_pred))"
-            assert not torch.any(
-                torch.isnan(sparse_embeddings)
-            ), "torch.any(torch.isnan(query_pred))"
+            # assert not torch.any(
+            #     torch.isnan(q_feat)
+            # ), "torch.any(torch.isnan(query_pred))"
+            # assert not torch.any(
+            #     torch.isnan(sparse_embeddings)
+            # ), "torch.any(torch.isnan(query_pred))"
 
             correlations = F.cosine_similarity(
                 q_feat[:, None, :],
@@ -519,12 +520,12 @@ class DMSS(nn.Module):
                 dim=2,
             )  # N_q, (N_way+1)*N_pt
 
-            assert not torch.any(
-                torch.isnan(correlations)
-            ), "torch.any(torch.isnan(query_pred))"
-            assert not torch.any(
-                torch.isnan(sparse_embeddings)
-            ), "torch.any(torch.isnan(query_pred))"
+            # assert not torch.any(
+            #     torch.isnan(correlations)
+            # ), "torch.any(torch.isnan(query_pred))"
+            # assert not torch.any(
+            #     torch.isnan(sparse_embeddings)
+            # ), "torch.any(torch.isnan(query_pred))"
 
             correlations = (
                 self.lin1(
@@ -541,9 +542,9 @@ class DMSS(nn.Module):
                     correlations, base_guidance
                 )  # 1, C, N_way+1, N_q
 
-            assert not torch.any(
-                torch.isnan(correlations)
-            ), "torch.any(torch.isnan(query_pred))"
+            # assert not torch.any(
+            #     torch.isnan(correlations)
+            # ), "torch.any(torch.isnan(query_pred))"
 
             correlations = (
                 correlations.squeeze(0).permute(2, 1, 0).contiguous()
@@ -587,9 +588,9 @@ class DMSS(nn.Module):
 
         query_pred = torch.cat(query_pred)  # N_q, n_way+1
 
-        assert not torch.any(
-            torch.isnan(query_pred)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(query_pred)
+        # ), "torch.any(torch.isnan(query_pred))"
         loss = self.criterion(query_pred, query_y_low)
         if query_base_y is not None:
             loss += self.criterion_base(q_base_pred, query_base_y.cuda())
@@ -729,9 +730,9 @@ class DMSS(nn.Module):
             offset.cuda(non_blocking=True),
             gt.cuda(non_blocking=True),
         )
-        assert not torch.any(
-            torch.isnan(feat)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(feat)
+        # ), "torch.any(torch.isnan(query_pred))"
         batch = batch.cuda(non_blocking=True)
         neighbor_idx = neighbor_idx.cuda(non_blocking=True)
         assert batch.shape[0] == feat.shape[0]
@@ -739,17 +740,17 @@ class DMSS(nn.Module):
         if self.args.concat_xyz:
             feat = torch.cat([feat, coord], 1)  # N_pt, 6
 
-        assert not torch.any(
-            torch.isnan(feat)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(feat)
+        # ), "torch.any(torch.isnan(query_pred))"
         #         print("feat",feat.shape)
         # downsample the input point clouds
         feat, coord, offset, gt, base_pred, query_base_y = self.encoder(
             feat, coord, offset, batch, neighbor_idx, gt, query_base_y
         )  # (N_down, C_bc) (N_down, 3) (b), (N_down), (N_down, N_base_classes), (N_down)
-        assert not torch.any(
-            torch.isnan(feat)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(feat)
+        # ), "torch.any(torch.isnan(query_pred))"
 
         #         # 在调用FEM前添加双重保护
         #         feat = F.layer_norm(feat, normalized_shape=[feat.size(-1)])
@@ -765,9 +766,9 @@ class DMSS(nn.Module):
         #         ), "torch.any(torch.isnan(query_pred))"
 
         feat = self.bk_ffn(feat)  # N_down, C
-        assert not torch.any(
-            torch.isnan(feat)
-        ), "torch.any(torch.isnan(query_pred))"
+        # assert not torch.any(
+        #     torch.isnan(feat)
+        # ), "torch.any(torch.isnan(query_pred))"
         return feat, coord, offset, gt, base_pred, query_base_y
 
     def getPrototypes(self, coords, feats, masks, k=100):

@@ -1,3 +1,8 @@
+# import sys
+#
+# from wheel.signatures.djbec import dsa_test
+#
+# print(f"解释器路径: {sys.executable}")
 from fontTools.misc.psOperators import ps_integer
 from torch_points3d.core.common_modules import FastBatchNorm1d
 from torch_points3d.modules.KPConv.kernels import KPConvLayer
@@ -143,147 +148,147 @@ class LinearAttention(nn.Module):
         return queried_values.contiguous()
 
 
-class SparseAttention(nn.Module):
-    def __init__(self, hidden_dim, nheads, window_size=64, sparse_ratio=0.5):
-        super().__init__()  # 64
-        self.hidden_dim = hidden_dim  # 64
-        self.nheads = nheads  #
-        self.window_size = window_size
-        self.sparse_ratio = sparse_ratio
-
-        # 初始化QKV投影层（与原LinearAttention一致）
-        self.q_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.k_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.v_proj = nn.Linear(hidden_dim, hidden_dim)
-
-        # 动态稀疏评分器（可选）
-        self.dynamic_scorer = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 4),
-            nn.ReLU(),
-            nn.Linear(hidden_dim // 4, 1)
-        )
-
-    def forward(self, queries, keys, values):
-        """输入输出与原LinearAttention完全一致:
-        Input:
-            queries: [N, L, H, D]
-            keys: [N, S, H, D]
-            values: [N, S, H, D]
-        Output:
-            [N, L, H, D]
-        """
-        queries = queries.float()
-        keys = keys.float()
-        values = values.float()
-
-        # 投影QKV（若输入未投影）
-        # print("queries shape:",queries.shape)
-        # print("q_proj",self.q_proj.weight.shape)
-        q = self.q_proj(queries)  # [N, L, H, D]
-        k = self.k_proj(keys)  # [N, S, H, D]
-        v = self.v_proj(values)  # [N, S, H, D]
-
-        # 生成动态稀疏掩码
-        sparse_mask = self._generate_sparse_mask(q, k)  # [N, H, L, S]
-
-        # 稀疏注意力计算
-        attn = self._sparse_attention(q, k, v, sparse_mask)
-        return attn.contiguous()
-
-    # def _generate_sparse_mask(self, q, k):
-    #     """SpargeAttn动态稀疏掩码生成"""
-    #     N, L, H, D = q.shape
-    #     S = k.shape[1]
-    #     effective_win = min(self.window_size ,S)
-    #     topk = max(1, int(effective_win * self.sparse_ratio))
-    #     topk = min(topk, effective_win)
-    #     # 局部窗口限制
-    #     base_mask = torch.zeros(L, S, device=q.device)
-    #     for i in range(L):
-    #         start = max(0, i - effective_win // 2)
-    #         end = min(S, start + effective_win)
-    #         base_mask[i, start:end] = 1
-    #
-    #     # 动态评分（Query-Key交互）
-    #     q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
-    #     k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
-    #     qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D**0.5) # [N, H, L, S]
-    #
-    #     # 稀疏剪枝（窗口内Top-K）
-    #     qk = qk * base_mask[None, None, :, :]  # 应用窗口限制
-    #     topk = int(self.window_size * self.sparse_ratio)
-    #     topk = min(topk,S)#确保k不超过S
-    #     topk = max(topk,1)
-    #     topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)  # [N, H, L, topk]
-    #
-    #     # 生成最终掩码
-    #     mask = torch.zeros_like(qk,dtype=torch.bool)
-    #     mask.scatter_(-1, topk_idx, True)
-    #     # print("mask.shape",mask.shape)
-    #     return mask.bool()
-
-    def _generate_sparse_mask(self, q, k):
-        """SpargeAttn动态稀疏掩码生成（修正版）"""
-        N, L, H, D = q.shape
-        S = k.shape[1]
-
-        # 计算有效窗口大小
-        effective_win = min(self.window_size, S)
-        half_win = effective_win // 2
-
-        # 向量化生成基础掩码
-        r = torch.arange(S, device=q.device).view(1, S) - torch.arange(L, device=q.device).view(L, 1)
-        base_mask = (r >= -half_win) & (r <= half_win)
-
-        # 动态评分
-        q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
-        k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
-        qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D ** 0.5)
-
-        # 应用窗口限制（使用负无穷）
-        qk = qk.masked_fill(~base_mask[None, None, :, :], float('-inf'))
-
-        # 动态计算topk
-        topk = max(1, min(int(effective_win * self.sparse_ratio), effective_win))
-        topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)
-
-        # 生成最终掩码
-        mask = torch.zeros_like(qk, dtype=torch.bool)
-        mask.scatter_(-1, topk_idx, True)
-        return mask
-
-    def _sparse_attention(self, q, k, v, mask):
-        """稀疏注意力计算"""
-        # print("q 统计:", q.min(), q.max(), torch.isnan(q).any())
-        # print("k 统计:", k.min(), k.max(), torch.isnan(k).any())
-        # print("v 统计:", v.min(), v.max(), torch.isnan(v).any())
-        q = torch.clamp(q, min=-1e4, max=1e4)  # 限制输入范围
-        k = torch.clamp(k, min=-1e4, max=1e4)
-
-        # 缩放点积
-        attn = torch.einsum("nlhd,nshd->nlsh", q, k) / (self.hidden_dim ** 0.5)
-        attn = attn.permute(0, 3, 1, 2)  # 调整attn维度顺序
-
-        # 掩码处理
-        attn = attn.masked_fill(~mask, float('-inf'))
-        attn = torch.softmax(attn, dim=-1)
-        # print("v.shape",v.shape)
-        # 聚合Value
-        # print("attn",attn.shape)
-        attn = attn.permute(0, 3, 1, 2)
-        # v = v.permute(0, 1, 2, 3)
-        # print("attn",attn.shape)
-        # print("v",v.shape)
-        output = torch.einsum("nlhs,nshd->nlhd", attn, v)
-        assert not torch.any(torch.isnan(output))
-        # print("output",output.shape)
-        return output
-
-    # def load_from_linear_attn(self, linear_attn_model):
-    #     """从原LinearAttention加载投影层参数（可选）"""
-    #     self.q_proj.load_state_dict(linear_attn_model.q_proj.state_dict())
-    #     self.k_proj.load_state_dict(linear_attn_model.k_proj.state_dict())
-    #     self.v_proj.load_state_dict(linear_attn_model.v_proj.state_dict())
+# class SparseAttention(nn.Module):
+#     def __init__(self, hidden_dim, nheads, window_size=64, sparse_ratio=0.5):
+#         super().__init__()  # 64
+#         self.hidden_dim = hidden_dim  # 64
+#         self.nheads = nheads  #
+#         self.window_size = window_size
+#         self.sparse_ratio = sparse_ratio
+#
+#         # 初始化QKV投影层（与原LinearAttention一致）
+#         self.q_proj = nn.Linear(hidden_dim, hidden_dim)
+#         self.k_proj = nn.Linear(hidden_dim, hidden_dim)
+#         self.v_proj = nn.Linear(hidden_dim, hidden_dim)
+#
+#         # 动态稀疏评分器（可选）
+#         self.dynamic_scorer = nn.Sequential(
+#             nn.Linear(hidden_dim, hidden_dim // 4),
+#             nn.ReLU(),
+#             nn.Linear(hidden_dim // 4, 1)
+#         )
+#
+#     def forward(self, queries, keys, values):
+#         """输入输出与原LinearAttention完全一致:
+#         Input:
+#             queries: [N, L, H, D]
+#             keys: [N, S, H, D]
+#             values: [N, S, H, D]
+#         Output:
+#             [N, L, H, D]
+#         """
+#         queries = queries.float()
+#         keys = keys.float()
+#         values = values.float()
+#
+#         # 投影QKV（若输入未投影）
+#         # print("queries shape:",queries.shape)
+#         # print("q_proj",self.q_proj.weight.shape)
+#         q = self.q_proj(queries)  # [N, L, H, D]
+#         k = self.k_proj(keys)  # [N, S, H, D]
+#         v = self.v_proj(values)  # [N, S, H, D]
+#
+#         # 生成动态稀疏掩码
+#         sparse_mask = self._generate_sparse_mask(q, k)  # [N, H, L, S]
+#
+#         # 稀疏注意力计算
+#         attn = self._sparse_attention(q, k, v, sparse_mask)
+#         return attn.contiguous()
+#
+#     # def _generate_sparse_mask(self, q, k):
+#     #     """SpargeAttn动态稀疏掩码生成"""
+#     #     N, L, H, D = q.shape
+#     #     S = k.shape[1]
+#     #     effective_win = min(self.window_size ,S)
+#     #     topk = max(1, int(effective_win * self.sparse_ratio))
+#     #     topk = min(topk, effective_win)
+#     #     # 局部窗口限制
+#     #     base_mask = torch.zeros(L, S, device=q.device)
+#     #     for i in range(L):
+#     #         start = max(0, i - effective_win // 2)
+#     #         end = min(S, start + effective_win)
+#     #         base_mask[i, start:end] = 1
+#     #
+#     #     # 动态评分（Query-Key交互）
+#     #     q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
+#     #     k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
+#     #     qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D**0.5) # [N, H, L, S]
+#     #
+#     #     # 稀疏剪枝（窗口内Top-K）
+#     #     qk = qk * base_mask[None, None, :, :]  # 应用窗口限制
+#     #     topk = int(self.window_size * self.sparse_ratio)
+#     #     topk = min(topk,S)#确保k不超过S
+#     #     topk = max(topk,1)
+#     #     topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)  # [N, H, L, topk]
+#     #
+#     #     # 生成最终掩码
+#     #     mask = torch.zeros_like(qk,dtype=torch.bool)
+#     #     mask.scatter_(-1, topk_idx, True)
+#     #     # print("mask.shape",mask.shape)
+#     #     return mask.bool()
+#
+#     def _generate_sparse_mask(self, q, k):
+#         """SpargeAttn动态稀疏掩码生成（修正版）"""
+#         N, L, H, D = q.shape
+#         S = k.shape[1]
+#
+#         # 计算有效窗口大小
+#         effective_win = min(self.window_size, S)
+#         half_win = effective_win // 2
+#
+#         # 向量化生成基础掩码
+#         r = torch.arange(S, device=q.device).view(1, S) - torch.arange(L, device=q.device).view(L, 1)
+#         base_mask = (r >= -half_win) & (r <= half_win)
+#
+#         # 动态评分
+#         q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
+#         k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
+#         qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D ** 0.5)
+#
+#         # 应用窗口限制（使用负无穷）
+#         qk = qk.masked_fill(~base_mask[None, None, :, :], float('-inf'))
+#
+#         # 动态计算topk
+#         topk = max(1, min(int(effective_win * self.sparse_ratio), effective_win))
+#         topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)
+#
+#         # 生成最终掩码
+#         mask = torch.zeros_like(qk, dtype=torch.bool)
+#         mask.scatter_(-1, topk_idx, True)
+#         return mask
+#
+#     def _sparse_attention(self, q, k, v, mask):
+#         """稀疏注意力计算"""
+#         # print("q 统计:", q.min(), q.max(), torch.isnan(q).any())
+#         # print("k 统计:", k.min(), k.max(), torch.isnan(k).any())
+#         # print("v 统计:", v.min(), v.max(), torch.isnan(v).any())
+#         q = torch.clamp(q, min=-1e4, max=1e4)  # 限制输入范围
+#         k = torch.clamp(k, min=-1e4, max=1e4)
+#
+#         # 缩放点积
+#         attn = torch.einsum("nlhd,nshd->nlsh", q, k) / (self.hidden_dim ** 0.5)
+#         attn = attn.permute(0, 3, 1, 2)  # 调整attn维度顺序
+#
+#         # 掩码处理
+#         attn = attn.masked_fill(~mask, float('-inf'))
+#         attn = torch.softmax(attn, dim=-1)
+#         # print("v.shape",v.shape)
+#         # 聚合Value
+#         # print("attn",attn.shape)
+#         attn = attn.permute(0, 3, 1, 2)
+#         # v = v.permute(0, 1, 2, 3)
+#         # print("attn",attn.shape)
+#         # print("v",v.shape)
+#         output = torch.einsum("nlhs,nshd->nlhd", attn, v)
+#         assert not torch.any(torch.isnan(output))
+#         # print("output",output.shape)
+#         return output
+#
+#     # def load_from_linear_attn(self, linear_attn_model):
+#     #     """从原LinearAttention加载投影层参数（可选）"""
+#     #     self.q_proj.load_state_dict(linear_attn_model.q_proj.state_dict())
+#     #     self.k_proj.load_state_dict(linear_attn_model.k_proj.state_dict())
+#     #     self.v_proj.load_state_dict(linear_attn_model.v_proj.state_dict())
 
 
 # class SparseAttention(nn.Module):
@@ -988,6 +993,163 @@ class SparseAttention(nn.Module):
 #         x = self.norm2(x + self.mlp(x))
 #         return x
 
+
+
+
+# class DynamicSparseAttention(nn.Module):
+#     def __init__(self, hidden_dim, nheads, window_size=64, topk_ratio=0.5, gate_dim=256):
+#         super().__init__()
+#         self.hidden_dim = hidden_dim
+#         self.nheads = nheads
+#         self.window_size = window_size
+#         self.topk_ratio = topk_ratio
+#
+#         # QKV投影层
+#         self.q_proj = nn.Linear(hidden_dim, hidden_dim)#[2,1196,4,48]
+#         self.k_proj = nn.Linear(hidden_dim, hidden_dim)
+#         self.v_proj = nn.Linear(hidden_dim, hidden_dim)
+#
+#         # 关键区域门控网络
+#         self.gate_network = nn.Sequential(
+#             nn.Linear(2 * hidden_dim, gate_dim),  # 输入是Query和Key的拼接
+#             nn.ReLU(),
+#             nn.Linear(gate_dim, nheads),
+#             nn.Sigmoid()  # 输出多头门控值，范围[0,1]
+#         )
+#
+#     def forward(self, queries, keys, values):
+#         """输入输出与原模块一致"""
+#         queries = queries.float()
+#         keys = keys.float()
+#         values = values.float()
+#
+#         # 投影QKV
+#         q = self.q_proj(queries)  # [N, L, H, D]
+#         k = self.k_proj(keys)  # [N, S, H, D]
+#         v = self.v_proj(values)  # [N, S, H, D]
+#
+#         # 生成动态稀疏掩码和门控值
+#         sparse_mask, gate_values = self._generate_gated_mask(q, k)  # [N, H, L, S], [N, L, H]
+#
+#         # 稀疏注意力计算（带门控）
+#         attn = self._gated_sparse_attention(q, k, v, sparse_mask, gate_values)
+#         return attn.contiguous()
+#
+#     def _generate_gated_mask(self, q, k):
+#         """生成动态稀疏掩码 + 关键区域门控值"""
+#         N, L, H, D = q.shape
+#         S = k.shape[1]
+#
+#         # 步骤1: 生成基础稀疏掩码 ----------------------------------------------
+#         # 计算有效窗口
+#         effective_win = min(self.window_size, S)
+#         half_win = effective_win // 2
+#
+#         # 向量化窗口掩码
+#         r = torch.arange(S, device=q.device).view(1, S) - torch.arange(L, device=q.device).view(L, 1)
+#         base_mask = (r >= -half_win) & (r <= half_win)  # [L, S]
+#
+#         # 动态评分
+#         q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
+#         k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
+#         qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D ** 0.5)  # [N, H, L, S]
+#
+#         # 窗口内Top-K选择
+#         qk = qk.masked_fill(~base_mask[None, None, :, :], float('-inf'))
+#         topk = max(1, min(int(effective_win * self.topk_ratio), effective_win))
+#         topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)  # [N, H, L, topk]
+#
+#         # 生成稀疏掩码
+#         sparse_mask = torch.zeros_like(qk, dtype=torch.bool)
+#         sparse_mask.scatter_(-1, topk_idx, True)
+#
+#         # 步骤2: 生成关键区域门控值 ------------------------------------------
+#         # 拼接Query和Key的特征（取均值）
+#         q_feat = q.mean(dim=2)  # [N, L, D]
+#         k_feat = k.mean(dim=2)  # [N, S, D]
+#
+#         # 通过插值对齐序列长度
+#         if S != L:
+#             k_feat = F.interpolate(k_feat.permute(0, 2, 1), size=L, mode='linear').permute(0, 2, 1)
+#
+#         # 拼接特征并生成门控值
+#         gate_input = torch.cat([q_feat, k_feat], dim=-1)  # [N, L, 2D]
+#         gate_values = self.gate_network(gate_input)  # [N, L, H]
+#
+#         return sparse_mask, gate_values
+#
+#     def _gated_sparse_attention(self, q, k, v, mask, gate):
+#         """带门控的稀疏注意力计算"""
+#         # 计算原始注意力分数
+#         attn = torch.einsum("nlhd,nshd->nlsh", q, k) / (self.hidden_dim ** 0.5)  # [N, L, S, H]
+#         attn = attn.permute(0, 3, 1, 2)  # [N, H, L, S]
+#
+#         # 应用门控增强关键区域
+#         gate_exp = gate.permute(0, 2, 1).unsqueeze(-1)  # [N, H, L, 1]
+#         attn = attn * (1 + gate_exp)  # 门控增强，+1保持原始注意力范围
+#
+#         # 掩码处理
+#         attn = attn.masked_fill(~mask, float('-inf'))
+#         attn = torch.softmax(attn, dim=-1)
+#         # print("attn",attn.shape)
+#         #
+#         # print("v",v.shape)
+#         # print("q", q.shape)
+#         # print("k", k.shape)
+#         # 聚合Value
+#         output = torch.einsum("nlhs,nshd->nlhd",
+#                               attn.permute(0, 3, 1, 2),  # [N, L, S, H]
+#                               v)  # [N, S, H, D]
+#         return output
+
+
+# 这是一个注意力层，它结合了查询、键和值的线性变换以及注意力机制，用于处理序列数据。
+# class AttentionLayer(nn.Module):
+#     def __init__(
+#         self, hidden_dim, guidance_dim, nheads=8, attention_type="sparse"
+#     ):#hidden_dim64   guidance_dim64
+#         super().__init__()
+#         self.nheads = nheads
+#         self.q = nn.Linear(hidden_dim + guidance_dim, hidden_dim)#(128,64)
+#         self.k = nn.Linear(hidden_dim + guidance_dim, hidden_dim)#(128,64)
+#         self.v = nn.Linear(hidden_dim, hidden_dim)#(64,64)
+#         print("self.q",self.q.weight.shape)
+#         if attention_type == "sparse":
+#             self.attention = SpargeAttention(
+#                 hidden_dim = hidden_dim,#64
+#                 nheads = nheads,#64
+#                 window_size=64,
+#                 sparse_ratio=0.5
+#             )
+#         # if attention_type == "linear":
+#         #     self.attention = LinearAttention()
+#         # elif attention_type == "full":
+#         #     self.attention = FullAttention()
+#         # elif attention_type == "sparse":
+#         #     self.attention = SpargeAttention()
+#         else:
+#             raise NotImplementedError
+#
+#     def forward(self, x):
+#         """
+#         Arguments:
+#             x: B, L, C
+#         """
+#         q = self.q(x)
+#         k = self.k(x)
+#         v = self.v(x)
+#
+#         q = rearrange(q, "B L (H D) -> B L H D", H=self.nheads)
+#         k = rearrange(k, "B S (H D) -> B S H D", H=self.nheads)
+#         v = rearrange(v, "B S (H D) -> B S H D", H=self.nheads)
+#
+#         out = self.attention(q, k, v)
+#         out = rearrange(out, "B L H D -> B L (H D)")
+#         return out
+
+# 这两个类分别实现了类别变换层和空间变换层，它们结合了注意力机制和多层感知机（MLP），用于处理类别信息和空间信息。
+
+
 class DynamicSparseAttention(nn.Module):
     """
     内存友好版动态稀疏注意力
@@ -1056,6 +1218,7 @@ class DynamicSparseAttention(nn.Module):
             block_size = int(block_size.item())
 
         effective_win = min(int(block_size), int(S))
+        # print("effective_win",effective_win)
         half_win = (effective_win - 1) // 2
         topk = max(1, int(effective_win * self.topk_ratio))
 
@@ -1219,6 +1382,7 @@ class DynamicSparseAttention(nn.Module):
         if S != L:
             k_feat = F.interpolate(k_feat.permute(0, 2, 1), size=L, mode='nearest').permute(0, 2, 1)
         gate_values = self.gate_network(torch.cat([q_feat, k_feat], dim=-1))  # [B,L,H]
+        # gate_values = torch.cat([q_feat, k_feat], dim=-1) # [B,L,H]  #no AGCE
 
         # 全局特征 -> 预测块权重
         global_feat = queries.mean(dim=1).mean(dim=1)  # [B,D]
@@ -1244,6 +1408,8 @@ class DynamicSparseAttention(nn.Module):
         # 等价融合：sum_i (Wi @ x_i) + b，再 LN+ReLU
         fused = self._fuse_blocks_sum_of_linears(block_outputs)#concat->Linear->LayerNorm->ReLU
 
+        # return fused + weighted_sum
+
         # 残差样式聚合
         out = fused + weighted_sum
 
@@ -1254,158 +1420,6 @@ class DynamicSparseAttention(nn.Module):
         return out
 
 
-# class DynamicSparseAttention(nn.Module):
-#     def __init__(self, hidden_dim, nheads, window_size=64, topk_ratio=0.5, gate_dim=256):
-#         super().__init__()
-#         self.hidden_dim = hidden_dim
-#         self.nheads = nheads
-#         self.window_size = window_size
-#         self.topk_ratio = topk_ratio
-#
-#         # QKV投影层
-#         self.q_proj = nn.Linear(hidden_dim, hidden_dim)#[2,1196,4,48]
-#         self.k_proj = nn.Linear(hidden_dim, hidden_dim)
-#         self.v_proj = nn.Linear(hidden_dim, hidden_dim)
-#
-#         # 关键区域门控网络
-#         self.gate_network = nn.Sequential(
-#             nn.Linear(2 * hidden_dim, gate_dim),  # 输入是Query和Key的拼接
-#             nn.ReLU(),
-#             nn.Linear(gate_dim, nheads),
-#             nn.Sigmoid()  # 输出多头门控值，范围[0,1]
-#         )
-#
-#     def forward(self, queries, keys, values):
-#         """输入输出与原模块一致"""
-#         queries = queries.float()
-#         keys = keys.float()
-#         values = values.float()
-#
-#         # 投影QKV
-#         q = self.q_proj(queries)  # [N, L, H, D]
-#         k = self.k_proj(keys)  # [N, S, H, D]
-#         v = self.v_proj(values)  # [N, S, H, D]
-#
-#         # 生成动态稀疏掩码和门控值
-#         sparse_mask, gate_values = self._generate_gated_mask(q, k)  # [N, H, L, S], [N, L, H]
-#
-#         # 稀疏注意力计算（带门控）
-#         attn = self._gated_sparse_attention(q, k, v, sparse_mask, gate_values)
-#         return attn.contiguous()
-#
-#     def _generate_gated_mask(self, q, k):
-#         """生成动态稀疏掩码 + 关键区域门控值"""
-#         N, L, H, D = q.shape
-#         S = k.shape[1]
-#
-#         # 步骤1: 生成基础稀疏掩码 ----------------------------------------------
-#         # 计算有效窗口
-#         effective_win = min(self.window_size, S)
-#         half_win = effective_win // 2
-#
-#         # 向量化窗口掩码
-#         r = torch.arange(S, device=q.device).view(1, S) - torch.arange(L, device=q.device).view(L, 1)
-#         base_mask = (r >= -half_win) & (r <= half_win)  # [L, S]
-#
-#         # 动态评分
-#         q_exp = rearrange(q, "n l h d -> n h l d")  # [N, H, L, D]
-#         k_exp = rearrange(k, "n s h d -> n h s d")  # [N, H, S, D]
-#         qk = torch.einsum("nhld,nhsd->nhls", q_exp, k_exp) / (D ** 0.5)  # [N, H, L, S]
-#
-#         # 窗口内Top-K选择
-#         qk = qk.masked_fill(~base_mask[None, None, :, :], float('-inf'))
-#         topk = max(1, min(int(effective_win * self.topk_ratio), effective_win))
-#         topk_val, topk_idx = torch.topk(qk, k=topk, dim=-1)  # [N, H, L, topk]
-#
-#         # 生成稀疏掩码
-#         sparse_mask = torch.zeros_like(qk, dtype=torch.bool)
-#         sparse_mask.scatter_(-1, topk_idx, True)
-#
-#         # 步骤2: 生成关键区域门控值 ------------------------------------------
-#         # 拼接Query和Key的特征（取均值）
-#         q_feat = q.mean(dim=2)  # [N, L, D]
-#         k_feat = k.mean(dim=2)  # [N, S, D]
-#
-#         # 通过插值对齐序列长度
-#         if S != L:
-#             k_feat = F.interpolate(k_feat.permute(0, 2, 1), size=L, mode='linear').permute(0, 2, 1)
-#
-#         # 拼接特征并生成门控值
-#         gate_input = torch.cat([q_feat, k_feat], dim=-1)  # [N, L, 2D]
-#         gate_values = self.gate_network(gate_input)  # [N, L, H]
-#
-#         return sparse_mask, gate_values
-#
-#     def _gated_sparse_attention(self, q, k, v, mask, gate):
-#         """带门控的稀疏注意力计算"""
-#         # 计算原始注意力分数
-#         attn = torch.einsum("nlhd,nshd->nlsh", q, k) / (self.hidden_dim ** 0.5)  # [N, L, S, H]
-#         attn = attn.permute(0, 3, 1, 2)  # [N, H, L, S]
-#
-#         # 应用门控增强关键区域
-#         gate_exp = gate.permute(0, 2, 1).unsqueeze(-1)  # [N, H, L, 1]
-#         attn = attn * (1 + gate_exp)  # 门控增强，+1保持原始注意力范围
-#
-#         # 掩码处理
-#         attn = attn.masked_fill(~mask, float('-inf'))
-#         attn = torch.softmax(attn, dim=-1)
-#         # print("attn",attn.shape)
-#         #
-#         # print("v",v.shape)
-#         # print("q", q.shape)
-#         # print("k", k.shape)
-#         # 聚合Value
-#         output = torch.einsum("nlhs,nshd->nlhd",
-#                               attn.permute(0, 3, 1, 2),  # [N, L, S, H]
-#                               v)  # [N, S, H, D]
-#         return output
-
-
-# 这是一个注意力层，它结合了查询、键和值的线性变换以及注意力机制，用于处理序列数据。
-# class AttentionLayer(nn.Module):
-#     def __init__(
-#         self, hidden_dim, guidance_dim, nheads=8, attention_type="sparse"
-#     ):#hidden_dim64   guidance_dim64
-#         super().__init__()
-#         self.nheads = nheads
-#         self.q = nn.Linear(hidden_dim + guidance_dim, hidden_dim)#(128,64)
-#         self.k = nn.Linear(hidden_dim + guidance_dim, hidden_dim)#(128,64)
-#         self.v = nn.Linear(hidden_dim, hidden_dim)#(64,64)
-#         print("self.q",self.q.weight.shape)
-#         if attention_type == "sparse":
-#             self.attention = SpargeAttention(
-#                 hidden_dim = hidden_dim,#64
-#                 nheads = nheads,#64
-#                 window_size=64,
-#                 sparse_ratio=0.5
-#             )
-#         # if attention_type == "linear":
-#         #     self.attention = LinearAttention()
-#         # elif attention_type == "full":
-#         #     self.attention = FullAttention()
-#         # elif attention_type == "sparse":
-#         #     self.attention = SpargeAttention()
-#         else:
-#             raise NotImplementedError
-#
-#     def forward(self, x):
-#         """
-#         Arguments:
-#             x: B, L, C
-#         """
-#         q = self.q(x)
-#         k = self.k(x)
-#         v = self.v(x)
-#
-#         q = rearrange(q, "B L (H D) -> B L H D", H=self.nheads)
-#         k = rearrange(k, "B S (H D) -> B S H D", H=self.nheads)
-#         v = rearrange(v, "B S (H D) -> B S H D", H=self.nheads)
-#
-#         out = self.attention(q, k, v)
-#         out = rearrange(out, "B L H D -> B L (H D)")
-#         return out
-
-# 这两个类分别实现了类别变换层和空间变换层，它们结合了注意力机制和多层感知机（MLP），用于处理类别信息和空间信息。
 class ClassTransformerLayer(nn.Module):
     def __init__(
             self,
@@ -1580,7 +1594,8 @@ class AttentionLayer(nn.Module):
             self.attention = DynamicSparseAttention(
                 hidden_dim=48,  # 192
                 nheads=nheads,
-                block_sizes=[8,32, 64]
+                block_sizes=[8,32,64]
+                # block_sizes=[16] #no MBAF
             )
         else:
             raise NotImplementedError

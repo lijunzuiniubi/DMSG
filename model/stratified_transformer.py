@@ -10,6 +10,7 @@ from zmq.sugar import device
 from lib.pointops2.functions import pointops
 
 
+
 def get_indice_pairs(
     p2v_map,
     counts,
@@ -547,9 +548,15 @@ class BasicLayer(nn.Module):
 
         new_offset = torch.cuda.IntTensor(new_offset)
 
+
+
         downsample_idx = pointops.furthestsampling(
             xyz, offset.int(), new_offset.int()
         )  # [N/8,]
+        #更正no module name lib.pointops2
+        # downsample_idx = pointops.furthestsampling_cuda(
+        #     xyz, offset.int(), new_offset.int()
+        # )  # [N/8,]
 
         new_window_size = 2 * torch.tensor([self.window_size] * 3).type_as(
             xyz

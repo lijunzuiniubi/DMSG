@@ -2,6 +2,14 @@
 COSeg Training script.
 
 """
+import os
+import sys
+import csv
+import subprocess
+import shlex
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import os
 import time
@@ -38,8 +46,110 @@ from util.logger import get_logger
 
 from util.lr import MultiStepWithWarmup, PolyLR
 from util.common_util import load_pretrain_checkpoint, evaluate_metric
-from model.coseg import COSeg
+from model.DMSS import DMSS
 import wandb
+
+
+# ====================== 新增：显存监控类 ======================
+class MemoryMonitor:
+    def __init__(self, device=0, save_path="./", phase="train"):
+        """
+        显存监控类，获取显卡实时显存占用并保存到CSV
+        :param device: GPU设备ID
+        :param save_path: CSV保存路径
+        :param phase: 阶段（train/val），区分保存文件
+        """
+        self.device = device
+        self.save_path = save_path
+        self.phase = phase
+        self.csv_file = os.path.join(save_path, f"{phase}_memory.csv")
+
+        # 显存记录
+        self.memory_records = []  # 存储每个batch的实时显存 (MB)
+        self.peak_memory = 0      # 峰值显存 (MB)
+        self.avg_memory = 0       # 平均显存 (MB)
+        self.min_memory = float('inf')  # 最小显存 (MB)
+
+        # 初始化CSV文件（仅主进程执行）
+        self._init_csv()
+
+    def _init_csv(self):
+        """初始化CSV文件，写入表头"""
+        if not os.path.exists(self.save_path):
+            os.makedirs(self.save_path)
+
+        # 仅当文件不存在时写入表头
+        if not os.path.exists(self.csv_file):
+            with open(self.csv_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    'epoch', 'batch_idx', 'real_time_mem_mb',
+                    'avg_mem_mb', 'peak_mem_mb', 'min_mem_mb'
+                ])
+
+    def _get_gpu_real_memory(self):
+        """
+        获取显卡实时显存占用（nvidia-smi显示的真实值）
+        :return: 实时显存占用 (MB)
+        """
+        try:
+            # 调用nvidia-smi获取指定GPU的显存使用
+            cmd = f"nvidia-smi --id={self.device} --query-gpu=memory.used --format=csv,nounits,noheader"
+            result = subprocess.check_output(shlex.split(cmd), encoding='utf-8')
+            real_mem = float(result.strip())
+            return real_mem
+        except Exception as e:
+            # 失败时返回PyTorch已分配显存作为备用
+            print(f"获取实时显存失败，使用PyTorch已分配显存替代: {e}")
+            return torch.cuda.memory_allocated(self.device) / 1024 / 1024
+
+    def reset(self):
+        """重置显存统计"""
+        self.memory_records = []
+        self.peak_memory = 0
+        self.avg_memory = 0
+        self.min_memory = float('inf')
+
+    def record(self, epoch, batch_idx):
+        """
+        记录当前批次的显存，并更新统计值
+        :param epoch: 当前epoch
+        :param batch_idx: 当前batch索引
+        """
+        # 获取实时显存
+        current_mem = self._get_gpu_real_memory()
+        self.memory_records.append(current_mem)
+
+        # 更新统计值
+        self.peak_memory = max(self.peak_memory, current_mem)
+        self.min_memory = min(self.min_memory, current_mem)
+        self.avg_memory = np.mean(self.memory_records) if self.memory_records else 0
+
+        # 写入CSV
+        self._write_to_csv(epoch, batch_idx, current_mem)
+
+    def _write_to_csv(self, epoch, batch_idx, current_mem):
+        """写入当前批次的显存数据到CSV"""
+        with open(self.csv_file, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                epoch + 1,  # epoch从1开始
+                batch_idx + 1,  # batch从1开始
+                round(current_mem, 2),
+                round(self.avg_memory, 2),
+                round(self.peak_memory, 2),
+                round(self.min_memory, 2)
+            ])
+
+    def get_stats(self):
+        """获取当前阶段的显存统计结果"""
+        return {
+            'avg_mem_mb': round(self.avg_memory, 2),
+            'peak_mem_mb': round(self.peak_memory, 2),
+            'min_mem_mb': round(self.min_memory, 2),
+            'total_batches': len(self.memory_records)
+        }
+# ====================== 显存监控类结束 ======================
 
 
 def get_parser():
@@ -83,16 +193,10 @@ def main():
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(
         str(x) for x in args.train_gpu
     )
-    # print(args)
-    # print("123",args['save_path'])
-#     os.environ["CUDA_VISIBLE_DEVICES"] = str(0)
 
     if not os.path.exists(args['save_path']):
         os.makedirs(args['save_path'])
-    # import torch.backends.mkldnn
-    # ackends.mkldnn.enabled = False
-    # os.environ["LRU_CACHE_CAPACITY"] = "1"
-    # cudnn.deterministic = True
+
     if args['manual_seed'] is not None:
         random.seed(args.manual_seed)
         np.random.seed(args.manual_seed)
@@ -109,11 +213,11 @@ def main():
         args.sync_bn = False
         args.distributed = False
         args.multiprocessing_distributed = False
-    if args.multiprocessing_distributed:  #False
+    if args.multiprocessing_distributed:
         port = find_free_port()
         args.dist_url = f"tcp://127.0.0.1:{port}"
         args.world_size = args.ngpus_per_node * args.world_size
-        mp.spawn(#spawn 函数用于创建多个进程
+        mp.spawn(
             main_worker,
             nprocs=args.ngpus_per_node,
             args=(args.ngpus_per_node, args),
@@ -125,21 +229,37 @@ def main():
 def main_worker(gpu, ngpus_per_node, argss):
     global args, best_iou
     args, best_iou = argss, 0
-    if args.distributed:##pass(false)
-        # os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    if args.distributed:
         torch.cuda.set_device(gpu)
         if args.dist_url == "env://" and args.rank == -1:
             args.rank = int(os.environ["RANK"])
         if args.multiprocessing_distributed:
             args.rank = args.rank * ngpus_per_node + gpu
-        dist.init_process_group(  #使用PyTorch框架进行分布式训练时初始化进程组的代码
+        dist.init_process_group(
             backend=args.dist_backend,
             init_method=args.dist_url,
             world_size=args.world_size,
             rank=args.rank,
         )
 
-    if main_process():#未进行分布式训练，main_process()为true
+    # ====================== 新增：初始化显存监控器 ======================
+    train_memory_monitor = None
+    val_memory_monitor = None
+    if main_process():
+        # 仅主进程初始化显存监控器（使用第一个GPU设备）
+        train_memory_monitor = MemoryMonitor(
+            device=args.train_gpu[0],
+            save_path=args.save_path,
+            phase="train"
+        )
+        val_memory_monitor = MemoryMonitor(
+            device=args.train_gpu[0],
+            save_path=args.save_path,
+            phase="val"
+        )
+    # =================================================================
+
+    if main_process():
         global logger, writer
         logger = get_logger(args.save_path)
         writer = SummaryWriter(args.save_path)
@@ -151,49 +271,85 @@ def main_worker(gpu, ngpus_per_node, argss):
             )
 
     # get model
-    model = COSeg(args)
+    model = DMSS(args)
 
+    # ---- 测试 FLOPs 和 Params（最终版：适配所有thop版本+彻底避坑）----
+    from thop import profile, clever_format
+    import torch
+    import torch.nn as nn
+    import traceback
 
-    # ---- 测试 FLOPs 和 Params ----
-    # from thop import profile, clever_format
-    # import torch
-    #
-    # if main_process():
-    #     model.eval().cuda()
-    #     with torch.no_grad():
-    #         # 1️⃣ offset 用 int32（torch_points_kernels）
-    #         support_offset = torch.tensor([0, 4096], dtype=torch.int32).cuda()
-    #         query_offset = torch.tensor([0, 4096], dtype=torch.int32).cuda()
-    #
-    #         # 2️⃣ 点特征
-    #         support_x = torch.rand(4096, 9).cuda()
-    #         query_x = torch.rand(4096, 9).cuda()
-    #
-    #         # 3️⃣ 标签保持为 long（cross_entropy 需要）
-    #         support_y = torch.zeros(4096, dtype=torch.long).cuda()
-    #         query_y = torch.zeros(4096, dtype=torch.long).cuda()
-    #
-    #         support_base_y = torch.zeros_like(support_y)
-    #         query_base_y = torch.zeros_like(query_y)
-    #
-    #         # 4️⃣ 采样类别 ID 用 int32 即可
-    #         sampled_classes = torch.tensor([0], dtype=torch.int32).cuda()
-    #
-    #         try:
-    #             flops, params = profile(
-    #                 model,
-    #                 inputs=(
-    #                     support_offset, support_x, support_y,
-    #                     query_offset, query_x, query_y, 0,
-    #                     support_base_y, query_base_y, sampled_classes
-    #                 ),
-    #                 verbose=False,
-    #             )
-    #             flops, params = clever_format([flops, params], "%.3f")
-    #             print(f"✅ Model FLOPs: {flops}, Params: {params}")
-    #         except Exception as e:
-    #             print("❌ FLOPs计算失败:", e)
+    def count_activation_hook(m, x, y):
+        """
+        通用激活层计数钩子：解决total_ops/total_params双属性报错
+        适用于LeakyReLU/ReLU/ReLU6/Sigmoid/GELU等所有逐元素激活层
+        """
+        # 逐元素操作FLOPs=输出总元素数，初始化total_ops
+        m.total_ops = torch.tensor([int(y.numel())], dtype=torch.float32)
+        # 激活层无任何可训练参数，total_params直接设0
+        m.total_params = torch.tensor([0], dtype=torch.float32)
 
+    if main_process():  # 仅主进程执行，分布式不重复计算
+        try:
+            # 1. 注册所有易报错的激活层钩子（一次性避坑）
+            custom_ops = {
+                nn.LeakyReLU: count_activation_hook,
+                nn.ReLU: count_activation_hook,
+                nn.ReLU6: count_activation_hook,
+                nn.PReLU: count_activation_hook,
+                nn.Sigmoid: count_activation_hook,
+                nn.GELU: count_activation_hook,
+                nn.Tanh: count_activation_hook,
+            }
+
+            # 2. 模型预处理：适配DDP+安全设为eval+CUDA
+            calc_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+            calc_model.eval()
+            if not next(calc_model.parameters()).is_cuda:
+                calc_model = calc_model.cuda()
+            device = next(calc_model.parameters()).device  # 自动匹配模型设备，更灵活
+
+            # 3. 构造点云模型输入（和model.forward参数顺序严格一致）
+            support_offset = torch.tensor([0, 4096], dtype=torch.int32, device=device)
+            query_offset = torch.tensor([0, 4096], dtype=torch.int32, device=device)
+            support_x = torch.randn(4096, 9, device=device)  # 4096点+9维特征（xyz+rgb+normal）
+            query_x = torch.randn(4096, 9, device=device)
+            support_y = torch.zeros(4096, dtype=torch.long, device=device)
+            query_y = torch.zeros(4096, dtype=torch.long, device=device)
+            support_base_y = torch.zeros_like(support_y, device=device)
+            query_base_y = torch.zeros_like(query_y, device=device)
+            sampled_classes = torch.tensor([0], dtype=torch.int32, device=device)
+
+            # 4. 包装输入（严格匹配model.forward参数顺序，不可修改）
+            model_inputs = (
+                support_offset, support_x, support_y,
+                query_offset, query_x, query_y, 0,
+                support_base_y, query_base_y, sampled_classes
+            )
+
+            # 5. 计算FLOPs/Params（删除ignore_modules，适配所有thop版本）
+            with torch.no_grad():
+                flops, params = profile(
+                    calc_model,
+                    inputs=model_inputs,
+                    custom_ops=custom_ops,
+                    verbose=False  # 关闭冗余打印
+                )
+
+            # 6. 格式化输出（G/M/K自动适配，保留3位小数）
+            flops_fmt, params_fmt = clever_format([flops, params], "%.3f")
+            print("=" * 80)
+            print(f"✅ FLOPs/Params计算成功！")
+            print(f"📊 模型总FLOPs: {flops_fmt} FLOPs")
+            print(f"📊 模型总参数量: {params_fmt}")
+            print("=" * 80)
+
+        except Exception as e:
+            print("=" * 80)
+            print(f"❌ FLOPs/Params计算失败！错误信息：{str(e)}")
+            print("📜 详细报错栈：")
+            traceback.print_exc()
+            print("=" * 80)
     # ---- FLOPs 测试结束 ----
 
 
@@ -206,8 +362,6 @@ def main_worker(gpu, ngpus_per_node, argss):
             momentum=args.momentum,
             weight_decay=args.weight_decay,
         )
-
-    #args.optimizer == "AdamW"
     elif args.optimizer == "AdamW":
         defaults = {}
         defaults["lr"] = args.base_lr
@@ -215,14 +369,12 @@ def main_worker(gpu, ngpus_per_node, argss):
         params = []
         memo = set()
 
-        #用于遍历模型中的所有模块和参数，并根据参数是否需要梯度来组织优化器的参数列表
         for module_name, module in model.named_modules():
             for module_param_name, value in module.named_parameters(
                 recurse=False
             ):
-                if not value.requires_grad:#这行代码检查参数是否需要计算梯度。如果参数不需要梯度（即不会被优化），则跳过当前迭代。
+                if not value.requires_grad:
                     continue
-                # Avoid duplicating parameters
                 if value in memo:
                     continue
                 memo.add(value)
@@ -230,12 +382,11 @@ def main_worker(gpu, ngpus_per_node, argss):
 
                 params.append({"params": [value], **hyperparams})
 
-        #这行代码创建了一个AdamW优化器实例，用于后续的训练过程中更新模型的参数。这个优化器将根据提供的学习率和权重衰减值来调整参数，以最小化训练过程中的损失函数。
         optimizer = torch.optim.AdamW(
             params, lr=args.base_lr, weight_decay=args.weight_decay
         )
 
-    if main_process():#true
+    if main_process():
         logger.info(args)
         logger.info("=> creating model ...")
         logger.info(model)
@@ -250,8 +401,8 @@ def main_worker(gpu, ngpus_per_node, argss):
     if args.distributed:
         args.workers = int(
             (args.workers + ngpus_per_node - 1) / ngpus_per_node
-        ) #ngpus_per_node为len(args.train_gpu)
-        if args.sync_bn: #sync_bn为false
+        )
+        if args.sync_bn:
             if main_process():
                 logger.info("use SyncBN")
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
@@ -263,7 +414,6 @@ def main_worker(gpu, ngpus_per_node, argss):
         model = model.cuda()
 
     if args.pretrain_backbone:
-        # load pretrained backbone
         model = load_pretrain_checkpoint(model, args.pretrain_backbone, gpu)
 
     if args.weight:
@@ -279,7 +429,6 @@ def main_worker(gpu, ngpus_per_node, argss):
                     k.replace("module.", ""): v
                     for k, v in pretrained_dict.items()
                 }
-#             print("weight",pretrained_dict.encoder.stem_layer.0.kpconv.weight.shape)
 
             model.load_state_dict(pretrained_dict, strict=False)
             if main_process():
@@ -343,7 +492,6 @@ def main_worker(gpu, ngpus_per_node, argss):
             )
         valid_calsses = list(val_data.classes)
 
-
     elif args.data_name == "scannetv2":
         if args.forvis:
             val_data = Scannet_FSForVIS(
@@ -380,8 +528,6 @@ def main_worker(gpu, ngpus_per_node, argss):
         )
 
     if not args.forvis:
-        # main process firstly call, since it will construct the dataset if not exist
-        # and avoid conflicts from other processes
         if main_process():
             logger.info(
                 "The main process prepares test data while other processes wait..."
@@ -409,7 +555,13 @@ def main_worker(gpu, ngpus_per_node, argss):
     )
 
     if args.test:
-        validate(val_loader, model, valid_calsses)
+        # ====================== 测试模式下调用validate ======================
+        if main_process():
+            val_memory_monitor.reset()
+        loss_val, mIoU_val, mAcc_val, allAcc_val = validate(
+            val_loader, model, valid_calsses, val_memory_monitor, epoch=0  # 测试模式epoch设为0
+        )
+        # =================================================================
         if main_process():
             writer.close()
             logger.info("==>Test done!")
@@ -508,7 +660,6 @@ def main_worker(gpu, ngpus_per_node, argss):
         )
     else:
         train_sampler = None
-    #train_loader为训练输入的数据
     train_loader = torch.utils.data.DataLoader(
         train_data,
         batch_size=1,
@@ -558,30 +709,6 @@ def main_worker(gpu, ngpus_per_node, argss):
         scheduler = lr_scheduler.MultiStepLR(
             optimizer, milestones=milestones, gamma=gamma
         )
-    # elif args.scheduler == "Poly":
-    #     if main_process():
-    #         logger.info(
-    #             "scheduler: Poly. scheduler_update: {}".format(
-    #                 args.scheduler_update
-    #             )
-    #         )
-    #     if args.scheduler_update == "epoch":
-    #         scheduler = PolyLR(
-    #             optimizer, max_iter=args.epochs, power=args.power
-    #         )
-    #     elif args.scheduler_update == "step":
-    #         iter_per_epoch = len(train_loader)
-    #         scheduler = PolyLR(
-    #             optimizer,
-    #             max_iter=args.epochs * iter_per_epoch,
-    #             power=args.power,
-    #         )
-    #     else:
-    #         raise ValueError(
-    #             "No such scheduler update {}".format(args.scheduler_update)
-    #         )
-    # else:
-    #     raise ValueError("No such scheduler {}".format(args.scheduler))
 
     if args.resume and os.path.isfile(args.resume):
         scheduler.load_state_dict(scheduler_state_dict)
@@ -600,7 +727,12 @@ def main_worker(gpu, ngpus_per_node, argss):
         if args.distributed:
             train_sampler.set_epoch(epoch)
 
-        loss_train, mIoU_train, mAcc_train, allAcc_train = train(#调用train函数
+        # ====================== 训练阶段显存监控重置 ======================
+        if main_process():
+            train_memory_monitor.reset()
+        # =================================================================
+
+        loss_train, mIoU_train, mAcc_train, allAcc_train = train(
             train_loader,
             model,
             optimizer,
@@ -608,7 +740,20 @@ def main_worker(gpu, ngpus_per_node, argss):
             scaler,
             scheduler,
             train_calsses,
+            train_memory_monitor,  # 传入训练显存监控器
         )
+
+        # ====================== 打印训练阶段显存统计 ======================
+        if main_process():
+            train_mem_stats = train_memory_monitor.get_stats()
+            logger.info(
+                f"Train Memory Stats (Epoch {epoch+1}): "
+                f"Avg={train_mem_stats['avg_mem_mb']}MB, "
+                f"Peak={train_mem_stats['peak_mem_mb']}MB, "
+                f"Min={train_mem_stats['min_mem_mb']}MB"
+            )
+        # =================================================================
+
         if args.scheduler_update == "epoch":
             scheduler.step()
         epoch_log = epoch + 1
@@ -621,9 +766,26 @@ def main_worker(gpu, ngpus_per_node, argss):
 
         is_best = False
         if args.evaluate and (epoch_log % args.eval_freq == 0):
+            # ====================== 验证阶段显存监控重置 ======================
+            if main_process():
+                val_memory_monitor.reset()
+            # =================================================================
+
             loss_val, mIoU_val, mAcc_val, allAcc_val = validate(
-                val_loader, model, valid_calsses
+                val_loader, model, valid_calsses, val_memory_monitor, epoch=epoch  # 传入epoch
             )
+
+            # ====================== 打印验证阶段显存统计 ======================
+            if main_process():
+                val_mem_stats = val_memory_monitor.get_stats()
+                logger.info(
+                    f"Val Memory Stats (Epoch {epoch+1}): "
+                    f"Avg={val_mem_stats['avg_mem_mb']}MB, "
+                    f"Peak={val_mem_stats['peak_mem_mb']}MB, "
+                    f"Min={val_mem_stats['min_mem_mb']}MB"
+                )
+            # =================================================================
+
             if main_process():
                 writer.add_scalar("loss_val", loss_val, epoch_log)
                 writer.add_scalar("mIoU_val", mIoU_val, epoch_log)
@@ -650,23 +812,12 @@ def main_worker(gpu, ngpus_per_node, argss):
 
 
 def train(
-    train_loader, model, optimizer, epoch, scaler, scheduler, train_calsses
+    train_loader, model, optimizer, epoch, scaler, scheduler, train_calsses, memory_monitor=None
 ):
     """
-
-    Args:
-        train_loader:
-        model:
-        optimizer:
-        epoch:
-        scaler:
-        scheduler:
-        train_calsses:
-
-    Returns:
-
+    训练函数
+    :param memory_monitor: 训练阶段显存监控器
     """
-    #代码创建了五个 AverageMeter 实例来追踪和记录训练过程中的不同指标
     batch_time = AverageMeter()
     data_time = AverageMeter()
     loss_meter = AverageMeter()
@@ -676,7 +827,7 @@ def train(
     model.train()
     end = time.time()
     max_iter = args.epochs * len(train_loader)
-    #用于迭代训练数据加载器（train_loader）中的批次数据，并计算数据加载时间
+
     for i, (
         support_x,
         support_base_y,
@@ -693,8 +844,7 @@ def train(
         query_y = query_y.cuda(non_blocking=True)
 
         use_amp = args.use_amp
-        #一种在训练神经网络时结合使用单精度（FP32）和半精度（FP16）的技术
-        with torch.cuda.amp.autocast(enabled=use_amp):
+        with torch.amp.autocast('cuda',enabled=use_amp):
             output, loss = model(
                 support_offset,
                 support_x,
@@ -708,10 +858,8 @@ def train(
                 sampled_classes=sampled_classes,
             )
 
-        #用于清除（归零）模型参数的梯度
         optimizer.zero_grad()
 
-        #启用自动混合精度
         if use_amp:
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -723,7 +871,7 @@ def train(
         if args.scheduler_update == "step":
             scheduler.step()
 
-        output = output.max(1)[1].squeeze(0)  # output: 1, c, pts
+        output = output.max(1)[1].squeeze(0)
         n = query_y.size(0)
         if args.multiprocessing_distributed:
             loss *= n
@@ -765,6 +913,11 @@ def train(
         remain_time = "{:02d}:{:02d}:{:02d}".format(
             int(t_h), int(t_m), int(t_s)
         )
+
+        # ====================== 记录训练批次显存 ======================
+        if main_process() and memory_monitor is not None:
+            memory_monitor.record(epoch, i)
+        # =================================================================
 
         if (i + 1) % args.print_freq == 0 and main_process():
             lr = scheduler.get_last_lr()
@@ -823,7 +976,12 @@ def train(
     return loss_meter.avg, mIoU, mAcc, allAcc
 
 
-def validate(val_loader, model, valid_calsses):
+def validate(val_loader, model, valid_calsses, memory_monitor=None, epoch=0):
+    """
+    验证函数
+    :param memory_monitor: 验证阶段显存监控器
+    :param epoch: 当前epoch（用于显存记录）
+    """
     if main_process():
         logger.info(">>>>>>>>>>>>>>>> Start Evaluation >>>>>>>>>>>>>>>>")
     batch_time = AverageMeter()
@@ -832,13 +990,8 @@ def validate(val_loader, model, valid_calsses):
     intersection_meter = AverageMeter()
     union_meter = AverageMeter()
     target_meter = AverageMeter()
-    # print("val_loader",dir(val_loader))
-    # print("val_loader.dataset",dir(val_loader.dataset))
-    # print("Scannetv2_FS_TEST",dir(Scannetv2_FS_TEST))
-    # print("val_loader.dataset.target_class",val_loader.dataset.target_class)
 
     if args.forvis:
-        # target_class = val_loader.dataset.target_class
         target_class = args.target_class
         pred_path = os.path.join(args.vis_save_path, target_class)
         os.makedirs(pred_path, exist_ok=True)
@@ -885,7 +1038,7 @@ def validate(val_loader, model, valid_calsses):
                 sampled_classes=sampled_classes,
             )
 
-        output = output.max(1)[1].squeeze(0)  # output: 1, c, pts
+        output = output.max(1)[1].squeeze(0)
         n = query_y.size(0)
         if args.multiprocessing_distributed:
             loss *= n
@@ -944,6 +1097,12 @@ def validate(val_loader, model, valid_calsses):
         loss_meter.update(loss.item(), n)
         batch_time.update(time.time() - end)
         end = time.time()
+
+        # ====================== 记录验证批次显存 ======================
+        if main_process() and memory_monitor is not None:
+            memory_monitor.record(epoch=epoch, batch_idx=i)
+        # =================================================================
+
         if (i + 1) % args.print_freq == 0 and main_process():
             logger.info(
                 "Test: [{}/{}] "
